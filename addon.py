@@ -1,5 +1,5 @@
 """Statische Nuvio-add-on: aanbevelingen per profiel op basis van de Nuvio-kijkgeschiedenis."""
-import json, os, datetime as dt, requests
+import csv, gzip, io, json, os, datetime as dt, requests
 from collections import Counter
 
 NUVIO = "https://api.nuvio.tv"
@@ -13,6 +13,8 @@ MIN_EPISODES = 2         # aantal afleveringen voordat een serie meetelt
 BECAUSE_ROWS = 3         # "Omdat je ... keek"-rijen voor films en voor series
 PICKS_FROM = 20          # "Picks for you" op basis van zoveel recente titels
 ROW_SIZE = 30            # titels per rij
+MIN_IMDB = 6.0           # laagste IMDb-score
+MIN_VOTES = 1000         # minimaal aantal IMDb-stemmen
 # ---------------------------------------
 CACHE = {}
 
@@ -94,20 +96,28 @@ def history(token, profile):
 def recs(kind, ident):
     return [x for page in (1, 2) for x in tmdb(f"/{kind}/{ident}/recommendations", page=page)["results"]]
 
-def good(x):
-    return x.get("poster_path") and x.get("vote_count", 0) >= 50 and x.get("vote_average", 0) >= 6
+RATINGS = {}
+
+def load_ratings():
+    """Officiele IMDb-dataset (dagelijks bijgewerkt, voor persoonlijk gebruik)."""
+    r = requests.get("https://datasets.imdbws.com/title.ratings.tsv.gz", timeout=120)
+    r.raise_for_status()
+    with gzip.open(io.BytesIO(r.content), "rt", encoding="utf-8") as f:
+        for row in csv.DictReader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+            if float(row["averageRating"]) >= MIN_IMDB and int(row["numVotes"]) >= MIN_VOTES:
+                RATINGS[row["tconst"]] = row["averageRating"]
 
 def metas(kind, items, seen, limit=30):
     out, done = [], set()
     for x in items:
         if len(out) >= limit:
             break
-        if (kind, x["id"]) in seen or x["id"] in done or not good(x):
+        if (kind, x["id"]) in seen or x["id"] in done or not x.get("poster_path"):
             continue
         done.add(x["id"])
         imdb = tmdb(f"/{kind}/{x['id']}/external_ids").get("imdb_id")
-        if imdb:
-            out.append({"id": imdb, "type": "movie" if kind == "movie" else "series",
+        if imdb in RATINGS:
+            out.append({"imdbRating": RATINGS[imdb], "id": imdb, "type": "movie" if kind == "movie" else "series",
                         "name": x.get("title") or x.get("name"),
                         "poster": "https://image.tmdb.org/t/p/w500" + x["poster_path"],
                         "description": x.get("overview", "")})
@@ -116,7 +126,6 @@ def metas(kind, items, seen, limit=30):
 def build(kind, recent, seen):
     """Geeft (catalogus-id, naam, titels) voor films of series."""
     mine = [i for k, i in recent if k == kind]
-    word = "Movies" if kind == "movie" else "Series"
     rows = []
     for ident in mine:                       # de 3 nieuwste met genoeg aanbevelingen
         if len(rows) == BECAUSE_ROWS:
@@ -125,7 +134,7 @@ def build(kind, recent, seen):
         if len(found) >= 5:
             info = tmdb(f"/{kind}/{ident}")
             title = info.get("title") or info.get("name")
-            rows.append((f"because-{kind}-{len(rows) + 1}", f"Because you watched {title}", found))
+            rows.append((f"because-{kind}-{len(rows) + 1}", f"Because you watched: {title}", found))
     score, items = Counter(), {}
     for n, ident in enumerate(mine[:PICKS_FROM]):
         for pos, x in enumerate(recs(kind, ident)):
@@ -133,7 +142,7 @@ def build(kind, recent, seen):
             items[x["id"]] = x
     ranked = sorted(items.values(), key=lambda x: -score[x["id"]] * x.get("vote_average", 0))
     picks = metas(kind, ranked, seen, ROW_SIZE)
-    return rows + [(f"picks-{kind}", f"Picks for You: {word}", picks)]
+    return rows + [(f"picks-{kind}", "Picks for You", picks)]
 
 def write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -141,6 +150,7 @@ def write(path, data):
         json.dump(data, f, ensure_ascii=False)
 
 def main():
+    load_ratings()
     session = nuvio("/auth/v1/token?grant_type=password",
                     {"email": os.environ["NUVIO_EMAIL"], "password": os.environ["NUVIO_PASSWORD"]})
     token = session["access_token"]
